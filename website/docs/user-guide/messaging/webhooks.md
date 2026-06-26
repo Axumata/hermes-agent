@@ -78,13 +78,14 @@ Routes define how different webhook sources are handled. Each route is a named e
 
 | Property | Required | Description |
 |----------|----------|-------------|
-| `events` | No | List of event types to accept (e.g. `["pull_request"]`). If empty, all events are accepted. Event type is read from `X-GitHub-Event`, `X-GitLab-Event`, or `event_type` in the payload. |
-| `secret` | **Yes** | HMAC secret for signature validation. Falls back to the global `secret` if not set on the route. Set to `"INSECURE_NO_AUTH"` for testing only (skips validation). |
+| `events` | No | List of event types to accept (e.g. `["pull_request"]`). If empty, all events are accepted. Event type is read from `X-GitHub-Event`, `X-GitLab-Event`, `event_type`, `type`, or `kind` in the payload. |
+| `secret` | **Yes** | Shared secret for request validation. Falls back to the global `secret` if not set on the route. Accepts a body HMAC (`X-Hub-Signature-256`, `X-Webhook-Signature`, Svix) **or** a static `Authorization: Bearer <secret>` (used by Holocron's notify webhook) **or** `X-Gitlab-Token`. Set to `"INSECURE_NO_AUTH"` for testing only (skips validation). |
 | `prompt` | No | Template string with dot-notation payload access (e.g. `{pull_request.title}`). If omitted, the full JSON payload is dumped into the prompt. |
 | `skills` | No | List of skill names to load for the agent run. |
 | `deliver` | No | Where to send the response: `github_comment`, `telegram`, `discord`, `slack`, `signal`, `sms`, `whatsapp`, `matrix`, `mattermost`, `homeassistant`, `email`, `dingtalk`, `feishu`, `wecom`, `weixin`, `bluebubbles`, `qqbot`, or `log` (default). |
 | `deliver_extra` | No | Additional delivery config — keys depend on `deliver` type (e.g. `repo`, `pr_number`, `chat_id`). Values support the same `{dot.notation}` templates as `prompt`. |
 | `deliver_only` | No | If `true`, skip the agent entirely — the rendered `prompt` template becomes the literal message that gets delivered. Zero LLM cost, sub-second delivery. See [Direct Delivery Mode](#direct-delivery-mode) for use cases. Requires `deliver` to be a real target (not `log`). |
+| `holocron_approval` | No | If `true`, render a [Holocron](#holocron-plan-approval) `plan.awaiting_approval` event as an interactive Approve/Deny/Explain card instead of dispatching to the agent. The plan's one-time approval nonce stays in gateway memory and is actuated only by a verified human tap. |
 
 ### Full example
 
@@ -326,6 +327,61 @@ hermes webhook subscribe antenna-matches \
 - Idempotency uses the same `X-GitHub-Delivery` / `X-Request-ID` header — retries with the same ID return `status=duplicate` and do NOT re-deliver.
 
 ---
+
+## Holocron Plan Approval {#holocron-plan-approval}
+
+[Holocron](https://github.com/) (the control plane) gates risky actions behind a
+human approval step. When an agent proposes a plan that needs sign-off, Holocron
+POSTs a `plan.awaiting_approval` notification carrying a **one-time, plan-scoped,
+short-TTL approval nonce**. A route flagged `holocron_approval: true` turns that
+event into an interactive DM with **Approve / Deny / Explain** buttons.
+
+The security model is the whole point:
+
+- The agent only *proposes*; it can never approve its own plan. Approval is
+  actuated **only** by a verified human tap, checked against your allowlist in
+  the gateway's callback handler.
+- The nonce never reaches the agent. A `holocron_approval` route does **not**
+  dispatch to the agent (that would put the nonce in agent context) — the nonce
+  is held in gateway memory and is never placed in button data, message text, or
+  logs. On a tap, the gateway POSTs it back to Holocron's nonce endpoint.
+- `Explain` shows Holocron's own recorded action/commands/risk — not agent
+  narration — so you always see what you're actually approving.
+
+### Setup
+
+```yaml
+platforms:
+  webhook:
+    enabled: true
+    extra:
+      port: 8644
+      routes:
+        holocron-plans:
+          events: ["plan.awaiting_approval"]
+          secret: "${HOLOCRON_NOTIFY_WEBHOOK_TOKEN}"   # matches Holocron's bearer token
+          holocron_approval: true
+          deliver: "telegram"                           # any platform with approval buttons
+          # deliver_extra: { chat_id: "..." }           # defaults to the home channel
+```
+
+Point Holocron at this route:
+
+```bash
+# On the Holocron side:
+export HOLOCRON_NOTIFY_WEBHOOK_URL="https://your-gateway:8644/webhooks/holocron-plans"
+export HOLOCRON_NOTIFY_WEBHOOK_TOKEN="<same secret as the route>"
+```
+
+And tell the gateway where to send the tap decision back:
+
+```bash
+export HOLOCRON_BASE_URL="https://your-holocron-host"   # e.g. http://127.0.0.1:8080
+```
+
+The decision POST authenticates with the nonce itself (no standing Holocron
+token lives on the gateway). See Holocron's `notify-webhook-contract.md` §6.1 for
+the endpoint contract.
 
 ## Dynamic Subscriptions (CLI) {#dynamic-subscriptions}
 

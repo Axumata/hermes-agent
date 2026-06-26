@@ -535,6 +535,7 @@ class WebhookAdapter(BasePlatformAdapter):
             or request.headers.get("X-GitLab-Event", "")
             or payload.get("event_type", "")
             or payload.get("type", "")
+            or payload.get("kind", "")  # Holocron notify envelope discriminator
             or "unknown"
         )
         allowed_events = route_config.get("events", [])
@@ -603,6 +604,44 @@ class WebhookAdapter(BasePlatformAdapter):
             return web.json_response(
                 {"status": "duplicate", "delivery_id": delivery_id},
                 status=200,
+            )
+
+        # ── Holocron plan-approval mode (holocron_approval) ─────
+        # A route flagged holocron_approval renders the event as an interactive
+        # approval card with Approve/Deny/Explain buttons — it does NOT dispatch
+        # to the agent. This is deliberate and load-bearing: the payload carries
+        # a one-time approval nonce, and routing it through the agent would put
+        # that nonce in agent context, collapsing the human/agent boundary. The
+        # nonce stays in gateway memory and is actuated only by a verified human
+        # tap (see TelegramAdapter.send_plan_approval / the hpa: callback).
+        if route_config.get("holocron_approval"):
+            logger.info(
+                "[webhook] plan-approval event=%s route=%s delivery=%s",
+                event_type, route_name, delivery_id,
+            )
+            try:
+                result = await self._deliver_plan_approval(payload, route_config)
+            except Exception:
+                logger.exception(
+                    "[webhook] plan-approval delivery failed route=%s delivery=%s",
+                    route_name, delivery_id,
+                )
+                return web.json_response(
+                    {"status": "error", "error": "Delivery failed", "delivery_id": delivery_id},
+                    status=502,
+                )
+            if result.success:
+                return web.json_response(
+                    {"status": "delivered", "route": route_name, "delivery_id": delivery_id},
+                    status=200,
+                )
+            logger.warning(
+                "[webhook] plan-approval target rejected route=%s error=%s",
+                route_name, result.error,
+            )
+            return web.json_response(
+                {"status": "error", "error": "Delivery failed", "delivery_id": delivery_id},
+                status=502,
             )
 
         # ── Direct delivery mode (deliver_only) ─────────────────
@@ -769,6 +808,13 @@ class WebhookAdapter(BasePlatformAdapter):
         gl_token = request.headers.get("X-Gitlab-Token", "")
         if gl_token:
             return hmac.compare_digest(gl_token, secret)
+
+        # Bearer shared-secret: Authorization: Bearer <secret>. Used by Holocron's
+        # notify webhook (see its notify-webhook-contract.md §3) and any sender
+        # that authenticates with a static token rather than a body HMAC.
+        auth_header = _header("Authorization")
+        if auth_header.startswith("Bearer "):
+            return hmac.compare_digest(auth_header[len("Bearer "):].strip(), secret)
 
         # Generic: X-Webhook-Signature = <hex HMAC-SHA256>
         generic_sig = request.headers.get("X-Webhook-Signature", "")
@@ -975,6 +1021,74 @@ class WebhookAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.error("[webhook] github_comment delivery error: %s", e)
             return SendResult(success=False, error=str(e))
+
+    async def _deliver_plan_approval(
+        self, payload: dict, route_config: dict
+    ) -> SendResult:
+        """Render a Holocron plan.awaiting_approval event as an interactive
+        approval card on the target platform, stashing the nonce server-side.
+
+        Resolves the target adapter + chat (home channel by default) like
+        _deliver_cross_platform, then calls the adapter's send_plan_approval —
+        the one method that stores the nonce out of agent reach and wires the
+        verified-tap buttons. Never logs the nonce.
+        """
+        if not self.gateway_runner:
+            return SendResult(success=False, error="No gateway runner for plan-approval delivery")
+
+        data = payload.get("data") or {}
+        plan_id = str(data.get("plan_id") or "")
+        nonce = str(data.get("nonce") or "")
+        if not plan_id or not nonce:
+            return SendResult(success=False, error="payload missing plan_id or nonce")
+
+        platform_name = route_config.get("deliver", "telegram")
+        try:
+            target_platform = Platform(platform_name)
+        except ValueError:
+            return SendResult(success=False, error=f"Unknown platform: {platform_name}")
+
+        adapter = self.gateway_runner.adapters.get(target_platform)
+        if not adapter:
+            return SendResult(success=False, error=f"Platform {platform_name} not connected")
+        send_plan_approval = getattr(adapter, "send_plan_approval", None)
+        if not callable(send_plan_approval):
+            return SendResult(
+                success=False,
+                error=f"Platform {platform_name} does not support plan approval",
+            )
+
+        extra = route_config.get("deliver_extra", {}) or {}
+        chat_id = extra.get("chat_id", "")
+        if not chat_id:
+            home = self.gateway_runner.config.get_home_channel(target_platform)
+            if home:
+                chat_id = home.chat_id
+            else:
+                return SendResult(
+                    success=False, error=f"No chat_id or home channel for {platform_name}"
+                )
+
+        metadata = None
+        thread_id = extra.get("message_thread_id") or extra.get("thread_id")
+        if thread_id:
+            metadata = {"thread_id": thread_id}
+
+        commands = data.get("commands")
+        return await send_plan_approval(
+            str(chat_id),
+            plan_id=plan_id,
+            nonce=nonce,
+            action=str(data.get("action") or ""),
+            kind=str(data.get("kind") or ""),
+            risk=str(data.get("risk") or ""),
+            tier=str(data.get("tier") or ""),
+            project=str(data.get("project") or ""),
+            commands=list(commands) if isinstance(commands, list) else None,
+            params=data.get("params") if isinstance(data.get("params"), dict) else None,
+            nonce_expires_at=str(data.get("nonce_expires_at") or ""),
+            metadata=metadata,
+        )
 
     async def _deliver_cross_platform(
         self, platform_name: str, content: str, delivery: dict

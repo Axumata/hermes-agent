@@ -152,6 +152,19 @@ class TestValidateSignature:
         req = _mock_request(headers={"X-Gitlab-Token": "wrong"})
         assert adapter._validate_signature(req, b"{}", "correct") is False
 
+    def test_validate_bearer_token(self):
+        """Authorization: Bearer <secret> match (Holocron notify webhook)."""
+        adapter = _make_adapter()
+        secret = "holo-notify-secret"
+        req = _mock_request(headers={"Authorization": f"Bearer {secret}"})
+        assert adapter._validate_signature(req, b"{}", secret) is True
+
+    def test_validate_bearer_token_wrong(self):
+        """Wrong bearer token is rejected."""
+        adapter = _make_adapter()
+        req = _mock_request(headers={"Authorization": "Bearer nope"})
+        assert adapter._validate_signature(req, b"{}", "correct") is False
+
     def test_validate_no_signature_with_secret_rejects(self):
         """Secret configured but no recognised signature header → reject."""
         adapter = _make_adapter()

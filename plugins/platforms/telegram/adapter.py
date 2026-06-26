@@ -13,6 +13,8 @@ import inspect
 import json
 import logging
 import os
+import tempfile
+import time
 import html as _html
 import re
 from datetime import datetime, timezone
@@ -592,6 +594,21 @@ class TelegramAdapter(BasePlatformAdapter):
         # Clarify button state: clarify_id → session_key (for the clarify tool's
         # multiple-choice prompts; see GatewayRunner clarify_callback wiring).
         self._clarify_state: Dict[str, str] = {}
+        # Holocron plan-approval state: approval_id → pending entry. The entry
+        # holds the one-time approval NONCE delivered by Holocron's webhook. The
+        # nonce lives ONLY here (server-side, gateway memory): it is never placed
+        # in callback_data, message text, logs, or any agent context, so the
+        # agent that proposed the plan is structurally unable to actuate it.
+        # See send_plan_approval() / the hpa: callback branch.
+        self._plan_approvals: Dict[str, Dict[str, Any]] = {}
+        import itertools as _itertools
+        self._plan_approval_counter = _itertools.count(1)
+        # Base URL of the Holocron control plane, for the verified-tap callback
+        # that POSTs the nonce decision. Env wins over per-platform extra config.
+        self._holocron_base_url: str = (
+            os.getenv("HOLOCRON_BASE_URL", "")
+            or str(self.config.extra.get("holocron_base_url", ""))
+        ).rstrip("/")
         # Notification mode for message sends.
         # "important" — only final responses, approvals, and slash confirmations
         #               trigger notifications; tool progress, streaming, status
@@ -3733,6 +3750,162 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_exec_approval failed: %s", self.name, e)
             return SendResult(success=False, error=str(e))
 
+    def _render_plan_approval_text(self, entry: Dict[str, Any], *, detailed: bool = False) -> str:
+        """Render the approval message from HOLOCRON's stored plan content.
+
+        This is the source of truth the owner sees — Holocron's own `action` /
+        `commands` / risk, NOT agent narration. `detailed=True` (the Explain
+        view) additionally dumps the recorded params verbatim.
+        """
+        action = str(entry.get("action") or f"Execute a {entry.get('kind', 'plan')} plan")
+        risk = str(entry.get("risk") or "?")
+        tier = str(entry.get("tier") or "")
+        project = str(entry.get("project") or "")
+        plan_id = str(entry.get("plan_id") or "")
+
+        meta_bits = [f"Risk: {_html.escape(risk)}"]
+        if tier:
+            meta_bits.append(f"Env: {_html.escape(tier)}")
+        if project:
+            meta_bits.append(f"Project: {_html.escape(project)}")
+
+        lines = [
+            "🔐 <b>Plan approval needed</b>",
+            "",
+            _html.escape(action),
+            " · ".join(meta_bits),
+        ]
+
+        commands = entry.get("commands") or []
+        if commands:
+            joined = "\n".join(str(c) for c in commands)
+            preview = joined[:3500] + "..." if len(joined) > 3500 else joined
+            lines += ["", "<b>Commands</b>", f"<pre>{_html.escape(preview)}</pre>"]
+
+        if detailed:
+            try:
+                params_json = json.dumps(entry.get("params") or {}, indent=2, sort_keys=True)
+            except (TypeError, ValueError):
+                params_json = str(entry.get("params"))
+            preview = params_json[:3000] + "..." if len(params_json) > 3000 else params_json
+            lines += ["", "<b>Plan details</b>", f"<pre>{_html.escape(preview)}</pre>"]
+
+        if plan_id:
+            lines += ["", f"<i>Plan {_html.escape(plan_id)}</i>"]
+        return "\n".join(lines)
+
+    def _build_plan_approval_keyboard(self, approval_id: str) -> "InlineKeyboardMarkup":
+        """Approve / Deny / Explain buttons. Callback data carries ONLY the
+        server-minted approval_id — never the nonce or any agent-derived value."""
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"hpa:approve:{approval_id}"),
+                InlineKeyboardButton("❌ Deny", callback_data=f"hpa:reject:{approval_id}"),
+            ],
+            [
+                InlineKeyboardButton("ℹ️ Explain", callback_data=f"hpa:explain:{approval_id}"),
+            ],
+        ])
+
+    async def send_plan_approval(
+        self,
+        chat_id: str,
+        *,
+        plan_id: str,
+        nonce: str,
+        action: str = "",
+        kind: str = "",
+        risk: str = "",
+        tier: str = "",
+        project: str = "",
+        commands: Optional[List[str]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        nonce_expires_at: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """DM the owner a Holocron plan-approval card with Approve/Deny/Explain.
+
+        The agent only proposes the plan; approval is actuated solely by a
+        verified human tap in the hpa: callback branch. The Holocron-minted
+        `nonce` is stashed server-side in `_plan_approvals` and is NEVER put in
+        the button data, the message text, or the logs.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        if not plan_id or not nonce:
+            return SendResult(success=False, error="plan_id and nonce are required")
+
+        approval_id = str(next(self._plan_approval_counter))
+        entry = {
+            "plan_id": plan_id,
+            "nonce": nonce,
+            "action": action,
+            "kind": kind,
+            "risk": risk,
+            "tier": tier,
+            "project": project,
+            "commands": list(commands or []),
+            "params": params or {},
+            "nonce_expires_at": nonce_expires_at,
+            "created_at": time.time(),
+        }
+
+        try:
+            text = self._render_plan_approval_text(entry)
+            thread_id = self._metadata_thread_id(metadata)
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": text,
+                "parse_mode": ParseMode.HTML,
+                "reply_markup": self._build_plan_approval_keyboard(approval_id),
+                **self._link_preview_kwargs(),
+            }
+            kwargs.update(
+                self._thread_kwargs_for_send(
+                    chat_id, thread_id, metadata, reply_to_mode=self._reply_to_mode
+                )
+            )
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+        except Exception as e:
+            logger.warning("[%s] send_plan_approval failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+        # Only record the pending entry (with the nonce) AFTER the message is
+        # safely out, so a send failure leaves no actuatable stash behind.
+        self._plan_approvals[approval_id] = entry
+        return SendResult(success=True, message_id=str(msg.message_id))
+
+    async def _post_plan_decision(
+        self, plan_id: str, decision: str, nonce: str, *, reason: str = ""
+    ) -> bool:
+        """POST the verified-tap decision to Holocron's nonce endpoint.
+
+        The nonce is the credential — no bearer token is sent. Returns True on a
+        2xx. Never logs the nonce.
+        """
+        if not self._holocron_base_url:
+            logger.error("[%s] HOLOCRON_BASE_URL not configured; cannot actuate plan decision", self.name)
+            return False
+        suffix = "approve-nonce" if decision == "approve" else "reject-nonce"
+        url = f"{self._holocron_base_url}/api/plans/{plan_id}/{suffix}"
+        body: Dict[str, Any] = {"nonce": nonce}
+        if decision == "reject" and reason:
+            body["reason"] = reason
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, json=body, headers={"Content-Type": "application/json"})
+            if 200 <= resp.status_code < 300:
+                logger.info("[%s] Holocron plan %s %s ok", self.name, plan_id, decision)
+                return True
+            logger.warning(
+                "[%s] Holocron plan %s %s failed: status %s", self.name, plan_id, decision, resp.status_code
+            )
+            return False
+        except Exception as exc:
+            logger.error("[%s] Holocron plan decision request error: %s", self.name, exc)
+            return False
+
     async def send_slash_confirm(
         self, chat_id: str, title: str, message: str, session_key: str,
         confirm_id: str, metadata: Optional[Dict[str, Any]] = None,
@@ -4430,6 +4603,104 @@ class TelegramAdapter(BasePlatformAdapter):
                 # button click.
                 if count and query_chat_id is not None:
                     self.resume_typing_for_chat(str(query_chat_id))
+            return
+
+        # --- Holocron plan-approval callbacks (hpa:decision:approval_id) ---
+        # This is the ONLY place a Holocron plan is actuated. The decision is
+        # carried out solely on a verified human tap; the nonce is read from
+        # server-side state (never from callback_data), so the agent that
+        # proposed the plan cannot reach this path.
+        if data.startswith("hpa:"):
+            parts = data.split(":", 2)
+            if len(parts) == 3:
+                decision = parts[1]  # approve | reject | explain
+                approval_id = parts[2]
+
+                caller_id = str(getattr(query.from_user, "id", ""))
+                if not self._is_callback_user_authorized(
+                    caller_id,
+                    chat_id=query_chat_id,
+                    chat_type=str(query_chat_type) if query_chat_type is not None else None,
+                    thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                    user_name=query_user_name,
+                ):
+                    await query.answer(text="⛔ You are not authorized to approve plans.")
+                    return
+
+                # Explain: show Holocron's stored content; do NOT consume the
+                # pending entry, and keep the buttons live.
+                if decision == "explain":
+                    entry = self._plan_approvals.get(approval_id)
+                    if not entry:
+                        await query.answer(text="This approval has expired.")
+                        return
+                    await query.answer()
+                    try:
+                        await query.edit_message_text(
+                            text=self._render_plan_approval_text(entry, detailed=True),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=self._build_plan_approval_keyboard(approval_id),
+                            **self._link_preview_kwargs(),
+                        )
+                    except Exception:
+                        pass  # non-fatal (e.g. "message not modified")
+                    return
+
+                # Approve / reject: consume the entry first so the decision is
+                # one-time and the other button goes inert.
+                entry = self._plan_approvals.pop(approval_id, None)
+                if not entry:
+                    await query.answer(text="This approval has already been resolved.")
+                    return
+
+                # Local expiry guard for a cleaner UX than Holocron's 403 (the
+                # nonce path on the server rejects an expired nonce regardless).
+                expires_at = str(entry.get("nonce_expires_at") or "")
+                if expires_at:
+                    try:
+                        from datetime import datetime, timezone
+                        exp = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                        if exp < datetime.now(timezone.utc):
+                            await query.answer(text="This approval has expired.")
+                            try:
+                                await query.edit_message_text(
+                                    text=self.format_message("⌛ Approval expired"),
+                                    parse_mode=ParseMode.MARKDOWN_V2,
+                                    reply_markup=None,
+                                )
+                            except Exception:
+                                pass
+                            return
+                    except (ValueError, TypeError):
+                        pass  # unparseable → let Holocron be the authority
+
+                user_display = getattr(query.from_user, "first_name", "User")
+                ok = await self._post_plan_decision(
+                    str(entry.get("plan_id")),
+                    "approve" if decision == "approve" else "reject",
+                    str(entry.get("nonce")),
+                    reason=f"denied by {user_display} via messenger" if decision == "reject" else "",
+                )
+
+                if ok:
+                    label = "✅ Approved" if decision == "approve" else "❌ Denied"
+                    await query.answer(text=label)
+                    final = f"{label} by {user_display}"
+                else:
+                    # The decision did not land — re-stash so the owner can retry
+                    # while the nonce is still valid.
+                    self._plan_approvals[approval_id] = entry
+                    await query.answer(text="⚠️ Could not reach Holocron — try again.")
+                    return
+
+                try:
+                    await query.edit_message_text(
+                        text=self.format_message(final),
+                        parse_mode=ParseMode.MARKDOWN_V2,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    pass  # non-fatal if edit fails
             return
 
         # --- Slash-confirm callbacks (sc:choice:confirm_id) ---
