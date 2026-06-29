@@ -1940,6 +1940,40 @@ This compaction should PRIORITISE preserving all information related to the focu
                 return idx, cls._strip_summary_prefix(_content_text_for_contains(content))
         return None, ""
 
+    @classmethod
+    def _collapse_duplicate_context_summaries(
+        cls,
+        messages: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Drop all but the newest context-compaction summary message.
+
+        When a window both **resumes with a persisted handoff summary** (which
+        lives in the protected head, commonly right after the system prompt)
+        and then **compacts in-session**, the freshly generated summary is
+        appended *after* that head handoff — leaving two near-identical
+        ``[CONTEXT COMPACTION — REFERENCE ONLY]`` blocks at the window head,
+        each paying the full summary token tax on every subsequent turn
+        (HARN-0001 #4a, observed in session 20260626_122958_87e7e531).
+
+        Keep only the newest summary (the latest in document order, i.e. the
+        in-session iterative update built from the inherited handoff) and drop
+        the older duplicate(s). We must NOT strip *every* summary: the
+        iterative-update path (``_previous_summary`` /
+        :meth:`_find_latest_context_summary` / :meth:`_generate_summary`)
+        relies on exactly one prior summary surviving. Non-summary messages
+        (system/head and real turns) keep their position and order.
+        """
+        summary_indices = [
+            i
+            for i, msg in enumerate(messages)
+            if cls._is_context_summary_content(msg.get("content"))
+        ]
+        if len(summary_indices) <= 1:
+            return messages
+        # Keep the last (newest) summary; drop the earlier duplicate(s).
+        drop = set(summary_indices[:-1])
+        return [msg for i, msg in enumerate(messages) if i not in drop]
+
     # ------------------------------------------------------------------
     # Tool-call / tool-result pair integrity helpers
     # ------------------------------------------------------------------
@@ -2648,6 +2682,15 @@ This compaction should PRIORITISE preserving all information related to the focu
             compressed.append(msg)
 
         self.compression_count += 1
+
+        # A persisted handoff summary inherited on resume sits in the protected
+        # head, and the summary we just assembled was appended *after* it. Left
+        # alone, the active set carries two near-identical [CONTEXT COMPACTION]
+        # blocks at the window head, paying the summary token tax twice every
+        # turn (HARN-0001 #4a). Collapse to the newest; the iterative-update
+        # state was already rehydrated into _previous_summary above, so dropping
+        # the stale duplicate does not lose continuity.
+        compressed = self._collapse_duplicate_context_summaries(compressed)
 
         compressed = self._sanitize_tool_pairs(compressed)
 

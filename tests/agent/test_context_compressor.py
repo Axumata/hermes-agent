@@ -2693,3 +2693,114 @@ class TestPreflightSentinelGuard:
         compressor.last_prompt_tokens = 50_000
         result = self._seed(compressor.last_prompt_tokens, 10_000)
         assert result == 50_000
+
+
+class TestCollapseDuplicateContextSummaries:
+    """Regression for HARN-0001 #4a (session 20260626_122958_87e7e531): a window
+    that both resumes with a persisted handoff summary AND compacts in-session
+    accumulated two near-identical [CONTEXT COMPACTION] blocks at the head,
+    paying the large summary token tax twice on every turn. The dedup keeps the
+    newest summary and drops the older duplicate(s)."""
+
+    def _summary_msg(self, role, body):
+        return {"role": role, "content": f"{SUMMARY_PREFIX}\n{body}"}
+
+    def test_keeps_only_newest_summary_and_preserves_order(self):
+        msgs = [
+            {"role": "system", "content": "System prompt"},
+            self._summary_msg("user", "OLDER inherited handoff body"),
+            {"role": "user", "content": "real turn A"},
+            {"role": "assistant", "content": "real turn B"},
+            self._summary_msg("assistant", "NEWER in-session summary body"),
+            {"role": "user", "content": "latest ask"},
+        ]
+        result = ContextCompressor._collapse_duplicate_context_summaries(msgs)
+
+        summaries = [
+            m for m in result
+            if ContextCompressor._is_context_summary_content(m.get("content"))
+        ]
+        # Exactly one summary survives, and it is the newest one.
+        assert len(summaries) == 1
+        assert "NEWER in-session summary body" in summaries[0]["content"]
+        assert "OLDER inherited handoff body" not in "\n".join(
+            str(m.get("content", "")) for m in result
+        )
+        # System/head message untouched.
+        assert result[0] == {"role": "system", "content": "System prompt"}
+        # Non-summary messages keep their relative order.
+        non_summary = [
+            m["content"] for m in result
+            if not ContextCompressor._is_context_summary_content(m.get("content"))
+        ]
+        assert non_summary == [
+            "System prompt",
+            "real turn A",
+            "real turn B",
+            "latest ask",
+        ]
+
+    def test_single_summary_is_noop(self):
+        msgs = [
+            {"role": "system", "content": "System prompt"},
+            self._summary_msg("user", "only summary"),
+            {"role": "user", "content": "latest"},
+        ]
+        result = ContextCompressor._collapse_duplicate_context_summaries(msgs)
+        assert result is msgs  # untouched — incremental-summary state needs one
+
+    def test_no_summaries_is_noop(self):
+        msgs = [
+            {"role": "system", "content": "System prompt"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ]
+        result = ContextCompressor._collapse_duplicate_context_summaries(msgs)
+        assert result is msgs
+
+    def test_compress_path_emits_single_summary_on_resume_plus_compaction(self):
+        """End-to-end: a resumed window carrying a head handoff summary that then
+        compacts in-session must persist exactly ONE summary block."""
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(
+                model="test/model",
+                protect_first_n=2,
+                protect_last_n=2,
+                quiet_mode=True,
+            )
+
+        msgs = [
+            {"role": "system", "content": "System prompt"},
+            # Persisted handoff inherited on resume (lives in protected head).
+            {"role": "user", "content": f"{SUMMARY_PREFIX}\nINHERITED_HANDOFF_BODY"},
+            {"role": "assistant", "content": "m2"},
+            {"role": "user", "content": "m3"},
+            {"role": "assistant", "content": "m4"},
+            {"role": "user", "content": "m5"},
+            {"role": "assistant", "content": "m6"},
+            {"role": "user", "content": "latest ask"},
+        ]
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "FRESH_IN_SESSION_BODY"
+
+        with (
+            patch.object(c, "_find_tail_cut_by_tokens", return_value=6),
+            patch("agent.context_compressor.call_llm", return_value=mock_response),
+        ):
+            result = c.compress(msgs)
+
+        summaries = [
+            m for m in result
+            if ContextCompressor._is_context_summary_content(m.get("content"))
+        ]
+        assert len(summaries) == 1, (
+            f"expected exactly one summary block, got {len(summaries)}:\n{result}"
+        )
+        combined = "\n".join(str(m.get("content", "")) for m in result)
+        assert "FRESH_IN_SESSION_BODY" in combined
+        assert "INHERITED_HANDOFF_BODY" not in combined
+        # System head preserved; latest ask still present in the tail.
+        assert result[0]["role"] == "system"
+        assert "latest ask" in combined
