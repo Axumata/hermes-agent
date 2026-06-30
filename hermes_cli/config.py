@@ -1331,6 +1331,20 @@ DEFAULT_CONFIG = {
                                       # session_search and recoverable, not deleted.
                                       # Default False during rollout; will flip on
                                       # after live validation.
+        "tool_output_budget_tokens": 50000,  # HERM-0003 tool-output-tier auto-compaction.
+                                      # A SECOND, smaller compaction tier that fires on a
+                                      # tool-output token budget (NOT the whole-context
+                                      # threshold above) so accumulated tool noise is
+                                      # summarized continuously and the live context stays
+                                      # lean. When the tokens of role:tool messages reach
+                                      # this budget, the older tool results are summarized
+                                      # via the cheap `auxiliary.tool_compression` model.
+                                      # 0 (or absent) disables the tier entirely. ~50K fits
+                                      # a 200K-context cheap model (Haiku) with room to spare.
+        "tool_output_protect_recent_turns": 4,  # Most-recent user turns the tool-output
+                                      # tier NEVER summarizes, so in-flight read→act data is
+                                      # always preserved raw. Lower = leaner context but more
+                                      # aggressive; higher = safer but keeps more tool noise.
     },
 
     # Kanban subsystem (orchestrator workers + dispatcher-driven child tasks).
@@ -1445,6 +1459,14 @@ DEFAULT_CONFIG = {
             "base_url": "",
             "api_key": "",
             "timeout": 120,        # seconds — compression summarises large contexts; increase for local models
+            "extra_body": {},
+        },
+        "tool_compression": {      # HERM-0003 cheap tier for tool-output auto-compaction.
+            "provider": "openrouter",  # The ~50K tool-output budget fits a 200K-ctx cheap
+            "model": "anthropic/claude-haiku-4.5",  # model, so this tier runs cheaply on Haiku.
+            "base_url": "",
+            "api_key": "",
+            "timeout": 120,
             "extra_body": {},
         },
         # Note: session_search no longer uses an auxiliary LLM (PR #27590 —

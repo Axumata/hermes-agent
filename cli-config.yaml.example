@@ -418,6 +418,20 @@ compression:
   # To pin a specific model/provider for compression summaries, use the
   # auxiliary section below (auxiliary.compression.provider / model).
 
+  # Tool-output-tier auto-compaction (a SECOND, cheaper, more frequent tier).
+  # The settings above govern the whole-context cliff (compress when the FULL
+  # prompt nears the model's limit). This tier instead fires on a tool-output
+  # token budget: once the accumulated `role:tool` messages in the live context
+  # reach `tool_output_budget_tokens`, the OLDER tool results are summarized away
+  # (via the cheap auxiliary.tool_compression model below) so tool noise never
+  # piles up to the cliff and the live context stays lean. Raw turns are archived
+  # (active=0) and remain recoverable via session-search — nothing is deleted.
+  # Set tool_output_budget_tokens to 0 to disable this tier entirely.
+  tool_output_budget_tokens: 50000
+  # Most-recent user turns this tier NEVER summarizes (keeps in-flight read→act
+  # data raw). Lower = leaner but more aggressive; higher = safer.
+  tool_output_protect_recent_turns: 4
+
 # =============================================================================
 # Anthropic prompt caching TTL
 # =============================================================================
@@ -477,6 +491,15 @@ prompt_caching:
 #   web_extract:
 #     provider: "auto"
 #     model: ""
+#
+#   # Tool-output-tier compaction (compression.tool_output_budget_tokens).
+#   # Deliberately a CHEAP, fitting model: the ~50K tool-output budget sits well
+#   # inside a 200K-context model, so this frequent tier runs cheaply. Defaults
+#   # to Haiku 4.5 via OpenRouter.
+#   tool_compression:
+#     provider: "openrouter"
+#     model: "anthropic/claude-haiku-4.5"
+#     timeout: 120
 #
 #   # Gemini 3.1 TTS hidden audio-tag insertion
 #   tts_audio_tags:

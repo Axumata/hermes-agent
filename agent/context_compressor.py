@@ -1645,7 +1645,11 @@ This compaction should PRIORITISE preserving all information related to the focu
 
         try:
             call_kwargs = {
-                "task": "compression",
+                # Auxiliary role driving provider/model/timeout resolution. Normally the
+                # "compression" role; the HERM-0003 tool-output tier temporarily sets
+                # ``summary_task`` to "tool_compression" so its offload runs on the cheap
+                # model. getattr default keeps the legacy behaviour for every other caller.
+                "task": getattr(self, "summary_task", "compression"),
                 "main_runtime": {
                     "model": self.model,
                     "provider": self.provider,

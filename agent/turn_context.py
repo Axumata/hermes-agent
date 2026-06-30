@@ -334,6 +334,9 @@ def build_turn_context(
     # Gate the (expensive) full token estimate behind a cheap pre-check.
     # See ``_should_run_preflight_estimate`` for the OR semantics that fix
     # issue #27405 (a few very large messages slipping past the count gate).
+    # ``_preflight_compacted`` tells the HERM-0003 tool-output tier below whether
+    # the 500K tier already compacted this turn, so the two never double-process.
+    _preflight_compacted = False
     if agent.compression_enabled and _should_run_preflight_estimate(
         messages,
         agent.context_compressor.protect_first_n,
@@ -400,6 +403,7 @@ def build_turn_context(
                     _orig_len, len(messages), _orig_tokens, _preflight_tokens
                 ):
                     break  # Cannot compress further: neither rows nor tokens moved
+                _preflight_compacted = True
                 conversation_history = None
                 agent._empty_content_retries = 0
                 agent._thinking_prefill_retries = 0
@@ -408,6 +412,31 @@ def build_turn_context(
                 agent._mute_post_response = False
                 if not _compressor.should_compress(_preflight_tokens):
                     break
+
+    # ── Tool-output-tier compaction (HERM-0003) ──
+    # A second, smaller compaction tier on a tool-output token budget: once the
+    # live ``role:tool`` messages reach ``compression.tool_output_budget_tokens``,
+    # the older tool results are summarized via the cheap ``tool_compression``
+    # model so accumulated tool noise is offloaded continuously and the live
+    # context stays lean — independent of the 500K preflight cliff above. Skipped
+    # when preflight already compacted this turn (no double-processing). Fully
+    # fail-open: any error leaves the turn's raw messages intact (see the helper).
+    try:
+        from agent.tool_output_compaction import maybe_compact_tool_output
+
+        messages, _tool_sp, _tool_did_offload = maybe_compact_tool_output(
+            agent,
+            messages,
+            system_message,
+            task_id=effective_task_id,
+            preflight_compacted=_preflight_compacted,
+        )
+        if _tool_did_offload:
+            if _tool_sp:
+                active_system_prompt = _tool_sp
+            conversation_history = None
+    except Exception:
+        logger.debug("tool-output-tier compaction skipped", exc_info=True)
 
     # Plugin hook: pre_llm_call (context injected into user message, not system prompt).
     plugin_user_context = ""
