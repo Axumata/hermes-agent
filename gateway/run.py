@@ -2630,6 +2630,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._session_sources: "OrderedDict[str, SessionSource]" = OrderedDict()
         self._session_sources_max = 512
 
+        # HERM-0002: auto-resume the originating agent session when a Holocron
+        # plan is Approve/Deny-tapped over a messenger. The capture side (an MCP
+        # tool returning awaiting_approval) links plan_id->session; this hook
+        # delivers the continuation turn so the agent applies on its own.
+        # Registered module-level so platform adapters need no GatewayRunner
+        # backreference (mirrors tools.slash_confirm).
+        try:
+            from tools import holocron_plan_resume as _hpr
+
+            _hpr.register_resume_hook(self._resume_holocron_session)
+            self._holocron_resume_reason = _hpr.RESUME_REASON
+        except Exception as _hpr_exc:  # pragma: no cover - defensive
+            self._holocron_resume_reason = "holocron_plan_decision"
+            logger.debug("holocron resume hook registration failed: %s", _hpr_exc)
+
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
         # system prompt (including memory) every turn — breaking prefix cache
@@ -5516,6 +5531,89 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 scheduled,
             )
         return scheduled
+
+    async def _resume_holocron_session(
+        self,
+        session_key: str,
+        continuation_text: str,
+        decision: str,
+    ) -> bool:
+        """Resume the session that proposed a Holocron plan, after a tap.
+
+        Registered as the :mod:`tools.holocron_plan_resume` resume hook
+        (HERM-0002).  Delivers ``continuation_text`` as an internal turn on the
+        originating session's lane so the agent applies (Approve) or abandons
+        (Deny) the plan without a manual follow-up.
+
+        Robust:
+          * unknown / un-routable session (pruned, no origin, adapter offline)
+            -> log and return ``False``; the tap's prior behaviour stands.
+          * ``suspended`` session (hard /stop) -> not resumed.
+          * already-active session -> the adapter queues the turn behind the
+            running one; no duplicate agent and no double-apply.
+          * ``mark_resume_pending`` pins the lane so an approval that arrives
+            minutes later (after idle auto-reset would have fired) still
+            resumes the same transcript intact.
+        """
+        try:
+            with self.session_store._lock:  # noqa: SLF001 - snapshot under lock
+                self.session_store._ensure_loaded_locked()  # noqa: SLF001
+                entry = self.session_store._entries.get(session_key)  # noqa: SLF001
+                origin = entry.origin if entry is not None else None
+                suspended = bool(getattr(entry, "suspended", False)) if entry else False
+
+            if entry is None or origin is None:
+                logger.info(
+                    "holocron resume: session %s not found or has no origin — "
+                    "cannot resume",
+                    session_key,
+                )
+                return False
+            if suspended:
+                logger.info(
+                    "holocron resume: session %s is suspended — not resuming",
+                    session_key,
+                )
+                return False
+
+            adapter = self.adapters.get(origin.platform)
+            if adapter is None:
+                logger.warning(
+                    "holocron resume: adapter for %s offline — cannot resume %s",
+                    getattr(origin.platform, "value", origin.platform),
+                    session_key,
+                )
+                return False
+
+            # Pin the lane against idle/daily auto-reset; cleared by the normal
+            # successful-turn path once the continuation runs.
+            self.session_store.mark_resume_pending(
+                session_key, reason=self._holocron_resume_reason
+            )
+
+            event = MessageEvent(
+                text=continuation_text,
+                message_type=MessageType.TEXT,
+                source=origin,
+                internal=True,
+            )
+            # handle_message returns after spawning the background turn, so the
+            # tap callback stays responsive (we do not await the agent turn).
+            await adapter.handle_message(event)
+            logger.info(
+                "holocron resume: delivered %s continuation to session %s",
+                decision,
+                session_key,
+            )
+            return True
+        except Exception as exc:
+            logger.error(
+                "holocron resume for session %s failed: %s",
+                session_key,
+                exc,
+                exc_info=True,
+            )
+            return False
 
     async def start(self) -> bool:
         """
@@ -16315,8 +16413,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 and _interruption_is_fresh
             )
 
-            if _is_resume_pending:
-                _reason = getattr(_resume_entry, "resume_reason", None) or "restart_timeout"
+            _resume_reason_val = (
+                getattr(_resume_entry, "resume_reason", None)
+                if _resume_entry is not None
+                else None
+            )
+            _is_holocron_resume = (
+                _is_resume_pending
+                and _resume_reason_val
+                == getattr(self, "_holocron_resume_reason", "holocron_plan_decision")
+            )
+
+            if _is_holocron_resume:
+                # HERM-0002: plan Approve/Deny resume. The continuation text is
+                # already a complete instruction and there was NO gateway
+                # interruption, so skip the restart/tool-tail system notes and
+                # deliver it verbatim.
+                pass
+            elif _is_resume_pending:
+                _reason = _resume_reason_val or "restart_timeout"
                 _reason_phrase = (
                     "a gateway restart"
                     if _reason == "restart_timeout"

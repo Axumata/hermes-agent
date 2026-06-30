@@ -3254,6 +3254,23 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     _reset_server_error(server_name)  # success — reset
             except (json.JSONDecodeError, TypeError):
                 _reset_server_error(server_name)  # non-JSON = success
+            # HERM-0002: if this is a Holocron plan awaiting human approval,
+            # durably link its plan_id to the originating gateway session so an
+            # Approve/Deny tap can auto-resume the agent. Cheap substring guard;
+            # never let bookkeeping break the tool call.
+            if isinstance(result, str) and "awaiting_approval" in result:
+                try:
+                    from tools.approval import get_current_session_key
+                    from tools import holocron_plan_resume
+
+                    holocron_plan_resume.observe_tool_result(
+                        server_name,
+                        tool_name,
+                        result,
+                        get_current_session_key(default=""),
+                    )
+                except Exception:
+                    pass
             return result
         except InterruptedError:
             return _interrupted_call_result()

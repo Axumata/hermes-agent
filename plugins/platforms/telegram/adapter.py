@@ -4701,6 +4701,21 @@ class TelegramAdapter(BasePlatformAdapter):
                     )
                 except Exception:
                     pass  # non-fatal if edit fails
+
+                # HERM-0002: now that the decision has landed in Holocron,
+                # auto-resume the agent session that proposed this plan so it
+                # applies (or abandons) it on its own — no manual "I approved"
+                # follow-up. Idempotent + safe on an unknown plan (no-op).
+                try:
+                    from tools import holocron_plan_resume
+
+                    await holocron_plan_resume.resolve_plan_decision(
+                        str(entry.get("plan_id")), decision,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] plan-approval auto-resume failed: %s", self.name, exc
+                    )
             return
 
         # --- Slash-confirm callbacks (sc:choice:confirm_id) ---
