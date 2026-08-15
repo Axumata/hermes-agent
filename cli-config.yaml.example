@@ -703,6 +703,18 @@ prompt_caching:
 #     provider: "auto"
 #     model: ""
 #     # max_concurrency: 2    # Optional: cap simultaneous compression calls
+#
+#   # Tool-output prune summaries — used only when the optional LLM mode of
+#   # the proactive tool-result prune is enabled (see
+#   # compression.proactive_prune_llm above).  This role fires far more often
+#   # than full compression on much smaller inputs, so point it at a SMALL,
+#   # cheap model.  "auto" resolves through the standard auxiliary auto-chain
+#   # (OpenRouter → Nous Portal → main endpoint), which already prefers a
+#   # cheap default model.
+#   tool_compression:
+#     provider: "auto"
+#     model: ""              # e.g. a small/cheap summarization-capable model
+#     timeout: 60
 
 # =============================================================================
 # Persistent Memory

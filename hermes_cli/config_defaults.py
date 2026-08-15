@@ -948,6 +948,21 @@ DEFAULT_CONFIG = {
             "extra_body": {},
             "reasoning_effort": "",  # per-task thinking level: none|minimal|low|medium|high|xhigh|max|ultra (empty = provider default)
         },
+        # Tool-output prune summaries — the optional LLM mode of the proactive
+        # tool-result prune (compression.proactive_prune_llm). Runs far more
+        # often than full compression on much smaller inputs, so point it at a
+        # small/cheap model; "auto" resolves through the standard auxiliary
+        # auto-chain (OpenRouter → Nous Portal → main endpoint), which already
+        # prefers a cheap default model.
+        "tool_compression": {
+            "provider": "auto",
+            "model": "",
+            "base_url": "",
+            "api_key": "",
+            "timeout": 60,         # seconds — prune batches are budget-bounded, far smaller than full compression
+            "extra_body": {},
+            "reasoning_effort": "",  # per-task thinking level: none|minimal|low|medium|high|xhigh|max|ultra (empty = provider default)
+        },
         # Note: session_search no longer uses an auxiliary LLM (PR #27590 —
         # single-shape tool returns DB content directly). The old
         # ``auxiliary.session_search.*`` block was removed here. Existing
